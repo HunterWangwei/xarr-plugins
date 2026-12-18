@@ -12,6 +12,7 @@ local CHANNEL_CODE = "binance_pay"
 local TX_PATH = "/sapi/v1/pay/transactions"
 local RATE_CACHE_KEY = "rate_cache"
 local RATE_CACHE_TTL = 300
+local PENDING_KEY = "pending_orders"
 local P2P_URL = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
 local FX_URL = "https://open.er-api.com/v6/latest/USD"
 
@@ -48,6 +49,8 @@ function plugin.pluginInfo()
             options = {
                 -- 实时汇率缓存, 由插件自动写入, 无需手动修改
                 { title = "汇率缓存(自动维护)", key = RATE_CACHE_KEY, default = "{}" },
+                -- 待支付订单的应付金额, 容差匹配时使用, 由插件自动写入
+                { title = "待支付订单(自动维护)", key = PENDING_KEY, default = "{}" },
             },
         }
     }
@@ -118,6 +121,11 @@ function plugin.formItems(ctx)
                 name = 'api_host', label = '接口地址', type = types.InputTypes.INPUT,
                 default = "https://api.binance.com",
                 options = { tip = '国内服务器可能需要代理或使用 api1~api4.binance.com' },
+            },
+            {
+                name = 'tolerance', label = '金额容差(±%)', type = types.InputTypes.INPUT, default = "0",
+                placeholder = "0",
+                options = { tip = '到账金额与应付金额相差在 ±N% 以内也算支付成功, 如 1 表示 ±1%。0 为精确匹配。多笔订单都在范围内时取金额最接近的一笔' },
             },
             {
                 name = 'lookback', label = '回溯分钟数', type = types.InputTypes.INPUT, default = "30",
@@ -213,6 +221,63 @@ local function resolve_rate(opt)
     return rate * (1 + adjust / 100), mode
 end
 
+-- 待支付订单记录: { [收款币安ID] = { {id=订单号, amt=应付分, ct=创建时间, exp=过期时间}, ... } }
+-- 框架只按金额精确匹配, 容差匹配需要知道每笔订单的应付金额, 所以插件自己记一份
+local function load_pending()
+    return json.decode(helper.get_plugin_option(PLUGIN, PENDING_KEY, "{}") or "{}") or {}
+end
+
+local function save_pending(all)
+    local now = helper.time_now_timestamp()
+    for acc, list in pairs(all) do
+        local keep = {}
+        for _, o in ipairs(list) do
+            if (tonumber(o.exp) or 0) > now then table.insert(keep, o) end
+        end
+        all[acc] = #keep > 0 and keep or nil
+    end
+    helper.set_plugin_option(PLUGIN, PENDING_KEY, json.encode(all))
+end
+
+local function add_pending(binanceId, orderId, amount, expire)
+    local now = helper.time_now_timestamp()
+    local all = load_pending()
+    local key = tostring(binanceId)
+    all[key] = all[key] or {}
+    table.insert(all[key], { id = orderId, amt = amount, ct = now, exp = expire or (now + 1800) })
+    save_pending(all)
+end
+
+-- 在待支付订单中找容差范围内金额最接近的一笔, 命中后从列表移除, 返回 应付分, 订单号
+local function take_pending(all, binanceId, fen, txTime, tolerance)
+    local list = all[tostring(binanceId)] or {}
+    local best, bestDiff
+    for i, o in ipairs(list) do
+        local amt = tonumber(o.amt) or 0
+        local inTime = txTime == 0 or (txTime >= (tonumber(o.ct) or 0) - 60 and txTime <= (tonumber(o.exp) or 0))
+        local diff = math.abs(fen - amt)
+        if inTime and amt > 0 and diff <= amt * tolerance / 100 + 0.000001 and (not bestDiff or diff < bestDiff) then
+            best, bestDiff = i, diff
+        end
+    end
+    if not best then return nil end
+    local o = table.remove(list, best)
+    return tonumber(o.amt), o.id
+end
+
+-- 定时任务和下单可能同时写, 保存前重新读取, 只删掉已匹配的订单
+local function remove_pending(ids)
+    local all = load_pending()
+    for acc, list in pairs(all) do
+        local keep = {}
+        for _, o in ipairs(list) do
+            if not ids[o.id] then table.insert(keep, o) end
+        end
+        all[acc] = keep
+    end
+    save_pending(all)
+end
+
 function plugin.create(ctx)
     local order = ctx.order_info
     local opt = ctx.account_options
@@ -229,13 +294,16 @@ function plugin.create(ctx)
     if ok == false then
         return { code = 500, message = "生成应付金额失败, 请稍后重试", data = { type = types.PaymentResultTypes.ERROR } }
     end
+    add_pending(opt.binance_id, order.order_id, amount, tonumber(order.expire_time))
 
     local currency = opt.currency or "USDT"
     local amountStr = helper.amount_int2str(amount)
     -- 汇率写进文字, 支付主题从中解析展示; 最多 4 位小数, 去掉末尾的 0
     local rateStr = string.format("%.4f", rate):gsub("0+$", ""):gsub("%.$", "")
-    local tip = string.format("请用币安 App「Pay → 发送」转账 %s %s 到币安ID %s。金额必须完全一致(页面上的人民币金额仅供参考), 否则无法自动到账。当前汇率 1 %s = %s 元",
-        amountStr, currency, opt.binance_id, currency, rateStr)
+    local tolerance = tonumber(opt.tolerance) or 0
+    local rule = tolerance > 0 and "请按此金额转账" or "金额必须完全一致"
+    local tip = string.format("请用币安 App「Pay → 发送」转账 %s %s 到币安ID %s。%s(页面上的人民币金额仅供参考), 否则无法自动到账。当前汇率 1 %s = %s 元",
+        amountStr, currency, opt.binance_id, rule, currency, rateStr)
 
     local data = {
         -- text: 支付模板把 content 原样显示在二维码区域
@@ -314,6 +382,9 @@ function plugin.check_account(ctx)
     end
 
     local currency = opt.currency or "USDT"
+    local tolerance = math.max(tonumber(opt.tolerance) or 0, 0)
+    local pending = load_pending()
+    local matchedIds = {}
     local reported = 0
     for _, tx in ipairs(list) do
         local amount = tonumber(tx.amount) or 0
@@ -331,6 +402,11 @@ function plugin.check_account(ctx)
                 local payer = tx.payerInfo or {}
                 -- 向下取到分, 多付零头仍能匹配
                 local fen = math.floor(amount * 100 + 0.000005)
+                local txTime = math.floor((tonumber(tx.transactionTime) or 0) / 1000)
+                -- 命中容差时按订单应付金额入库, 让框架的精确匹配能对上; 实收金额写在备注里
+                local matched, orderId = take_pending(pending, opt.binance_id, fen, txTime, tolerance)
+                if orderId then matchedIds[orderId] = true end
+                local reportFen = matched or fen
                 local insertId = orderPayHelper.third_order_insert({
                     pay_type = account.pay_type,
                     channel_code = account.code,
@@ -341,18 +417,22 @@ function plugin.check_account(ctx)
                     buyer_name = tostring(payer.name or ""),
                     out_order_id = tx.transactionId,
                     third_order_id = tx.transactionId,
-                    amount = fen,
-                    remark = string.format("%s %s %s", tostring(tx.orderType), tx.amount, tx.currency),
-                    trans_time = math.floor((tonumber(tx.transactionTime) or 0) / 1000),
+                    amount = reportFen,
+                    remark = string.format("%s 实收 %s %s", tostring(tx.orderType), tx.amount, tx.currency)
+                        .. (reportFen ~= fen and (" 按应付 " .. helper.amount_int2str(reportFen) .. " 匹配") or ""),
+                    trans_time = txTime,
                     type = tostring(tx.orderType),
                 })
                 if insertId and insertId > 0 then
                     local code, msg = orderPayHelper.third_order_report(insertId)
-                    log.info(PLUGIN, "到账", tx.transactionId, tx.amount, tx.currency, code, msg)
+                    log.info(PLUGIN, "到账", tx.transactionId, tx.amount, tx.currency, "上报", helper.amount_int2str(reportFen), code, msg)
                     reported = reported + 1
                 end
             end
         end
+    end
+    if next(matchedIds) then
+        remove_pending(matchedIds)
     end
     return { code = 200, message = string.format("检查完成, 新到账 %d 笔", reported) }
 end
